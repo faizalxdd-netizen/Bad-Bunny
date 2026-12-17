@@ -84,12 +84,14 @@ function skorLagu(c, query, index) {
   const author = normalize(c.author);
   const minta = VARIAN.test(query);
   let sk = -index;
-  if (/ topic$/.test(author)) sk += 40;
-  if (/vevo$/.test(author.replace(/\s/g, ''))) sk += 25;
+  if (!minta && / topic$/.test(author)) sk += 60; // "Artis - Topic" = lagu aslinya (versi album/audio)
+  if (!minta && /\b(official )?audio\b/.test(title)) sk += 25;
   const qt = tokens(query);
   if (tokens(c.author).some((w) => qt.includes(w))) sk += 15;
-  if (/official (audio|video|music video|mv|lyric video|visualizer)/.test(title)) sk += 20;
+  if (minta && VARIAN.test(c.title)) sk += 30; // user memang mencari versi itu (cover/remix/live...)
   if (!minta) {
+    // Visualizer / video klip / video lirik = lagu yang sama tapi bukan versi album/audio
+    if (/\b(visuali[sz]er|official video|video oficial|music video|lyric video|lyrics video|mv|video clip)\b/.test(title)) sk -= 20;
     if (VARIAN.test(c.title)) sk -= 40;
     if (NOISE.test(c.title)) sk -= 40;
     if ((c.durationMS || 0) > 9 * 60_000) sk -= 25;
@@ -102,6 +104,21 @@ function rankCandidates(list, query) {
     .map((c, i) => ({ c, sk: skorLagu(c, query, i) }))
     .sort((a, b) => b.sk - a.sk)
     .map((x) => x.c);
+}
+
+// Bersihkan judul YouTube untuk dicari ulang di sumber lain (SoundCloud):
+// "Bad Bunny - Un Coco (360° Visualizer) | Un Verano Sin Ti" -> "Bad Bunny Un Coco"
+function queryCadangan(info) {
+  const artis = String(info.author || '').replace(/\s*-\s*Topic$/i, '').trim();
+  let judul = String(info.title || '')
+    .split('|')[0]
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\b(official|audio|video|visuali[sz]er|lyrics?|hd|hq)\b/gi, ' ')
+    .replace(/\s+-\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const sudahAda = normalize(judul).startsWith(normalize(artis));
+  return `${sudahAda ? '' : artis + ' '}${judul}`.replace(/\s+/g, ' ').trim().slice(0, 100);
 }
 // </PURE>
 
@@ -676,32 +693,43 @@ async function cariLagu(player, query, user) {
     if (!alt) return null;
     q = alt;
   }
-  for (const src of ['ytsearch', 'scsearch']) {
+  const cari = async (kata, src) => {
     try {
-      const res = await player.search({ query: q, source: src }, user);
-      const tracks = (res.tracks || []).filter((t) => !t.info.isStream);
-      if (!tracks.length) continue;
-      return { tracks: [src === 'ytsearch' ? urutkan(tracks, q)[0] : tracks[0]], playlist: null };
+      const res = await player.search({ query: kata, source: src }, user);
+      return (res.tracks || []).filter((t) => !t.info.isStream);
     } catch (e) {
       console.error(`[musik] ${src}:`, e.message);
+      return [];
     }
-  }
-  return null;
+  };
+  // Pencarian kedua dengan kata "topic" memunculkan kanal "Artis - Topic" (lagu versi album/audio),
+  // bukan cuma video klip. Hasil digabung lalu diberi peringkat.
+  const [biasa, topic] = await Promise.all([
+    cari(q, 'ytsearch'),
+    VARIAN.test(q) ? Promise.resolve([]) : cari(`${q} topic`, 'ytsearch'),
+  ]);
+  const lihat = new Set();
+  const kunci = (t) => t.info.identifier || t.info.uri || `${t.info.title}|${t.info.author}`;
+  const gabung = [...biasa, ...topic].filter((t) => !lihat.has(kunci(t)) && lihat.add(kunci(t)));
+  if (gabung.length) return { tracks: [urutkan(gabung, q)[0]], playlist: null };
+  const sc = await cari(q, 'scsearch');
+  return sc.length ? { tracks: [sc[0]], playlist: null } : null;
 }
 
 // Lagu gagal diputar (mis. YouTube memblokir) -> coba versi SoundCloud
-async function cobaCadangan(player, track) {
+async function cobaCadangan(player, track, sebab) {
   try {
     if (!track?.info || track.userData?.cadangan) return;
-    const q = `${track.info.title} ${track.info.author}`.replace(/[\[\]()]/g, ' ').slice(0, 100);
+    const q = queryCadangan(track.info);
+    const sebabTeks = sebab ? ` penyebab: ${bersihJudul(sebab, 160)}` : '';
     const res = await player.search({ query: q, source: 'scsearch' }, track.requester);
     const cands = (res.tracks || []).filter((t) => !t.info.isStream);
     const pilih = cands.find((t) => Math.abs(t.info.duration - track.info.duration) <= 8000) || cands[0];
-    if (!pilih) return void kirimMusik(player, `acho, **${bersihJudul(track.info.title)}** gagal diputar dan nggak ada cadangannya. skip dulu, pana.`);
+    if (!pilih) return void kirimMusik(player, `acho, **${bersihJudul(track.info.title)}** gagal diputar dari sumber utama dan versi soundcloud-nya juga nggak ada, pana.${sebabTeks}`);
     pilih.userData = { ...(pilih.userData || {}), cadangan: true };
     await player.queue.add(pilih, 0);
     if (!player.playing && !player.paused) await player.play();
-    kirimMusik(player, `⚠️ **${bersihJudul(track.info.title)}** gagal dari sumber utama, pakai versi SoundCloud.`);
+    kirimMusik(player, `⚠️ **${bersihJudul(track.info.title)}** gagal dari sumber utama, pakai versi SoundCloud.${sebabTeks}`);
   } catch (e) {
     console.error('[musik] cadangan:', e.message);
   }
@@ -718,7 +746,7 @@ if (lava) {
   });
   lava.on('trackError', (player, track, payload) => {
     console.error('[lavalink] trackError:', payload?.exception?.message || payload?.error);
-    cobaCadangan(player, track);
+    cobaCadangan(player, track, payload?.exception?.message || payload?.error);
   });
   lava.on('trackStuck', (player, track) => cobaCadangan(player, track));
   lava.on('queueEnd', (player) => kirimMusik(player, 'listo, antrean habis. ?play lagi kalau mau, pana 🐰'));
